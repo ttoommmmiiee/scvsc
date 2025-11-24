@@ -1,11 +1,25 @@
+// scService.js
 const vscode = require('vscode');
 const { flashHighlight, stringifyError, getDefaultSCLangExecutable } = require('./util');
-
 const Lang = require('supercolliderjs').lang.default;
-let lang = null;
 
+/**
+ * Simple SCLang service for VS Code
+ *
+ * Exports a small API used by the extension:
+ * - initStatusBar
+ * - startSCLang
+ * - stopSCLang
+ * - rebootSCLang
+ * - toggleSCLang
+ * - bootSCSynth
+ * - evaluate
+ * - hush
+ */
+
+// ---------- Singletons / UI ----------
 const postWindow = vscode.window.createOutputChannel('scvsc postWindow');
-const statusBar = vscode.window.createStatusBarItem('scstatus', 2);
+const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 2);
 
 const SCLANG_STATUS_BAR = 'sclang';
 const SCLANG_STATUS_BAR_OFF = `${SCLANG_STATUS_BAR} ⭕`;
@@ -15,78 +29,130 @@ statusBar.text = SCLANG_STATUS_BAR_OFF;
 statusBar.command = 'supercollider.toggleSCLang';
 statusBar.tooltip = 'Click to boot or quit the SuperCollider interpreter.';
 
-async function initStatusBar() {
-  statusBar.show();
-  return;
+// ---------- Internal state ----------
+let lang = null;
+
+// ---------- Helpers ----------
+function safeEditor() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    postWindow.appendLine('No active editor.');
+  }
+  return editor;
 }
 
+function showError(err) {
+  const s = typeof err === 'string' ? err : stringifyError(err);
+  postWindow.appendLine(s);
+  console.error(err);
+}
+
+function ensureStatusBarOn() {
+  statusBar.text = SCLANG_STATUS_BAR_ON;
+  statusBar.show();
+}
+
+function ensureStatusBarOff() {
+  statusBar.text = SCLANG_STATUS_BAR_OFF;
+  statusBar.show();
+}
+
+// ---------- Public functions ----------
+async function initStatusBar() {
+  statusBar.show();
+}
+
+// Start sclang and wire stdout/stderr to the output channel
 async function startSCLang() {
+  if (lang) {
+    postWindow.appendLine('There is already an instance of sclang running.');
+    ensureStatusBarOn();
+    return;
+  }
+
   const configuration = vscode.workspace.getConfiguration();
   const scLangPath = configuration.get('supercollider.sclang.cmd');
   const confFile = configuration.get('supercollider.sclang.sclang_conf');
-
-  if (lang) {
-    postWindow.appendLine('there is already an instance of sclang running.');
-    return;
-  }
 
   try {
     lang = new Lang({
       sclang: scLangPath || getDefaultSCLangExecutable(),
       sclang_conf: confFile || undefined,
-      failIfSclangConfIsMissing: confFile ? true : false,
+      failIfSclangConfIsMissing: !!confFile,
     });
 
+    // stdout handler
     lang.on('stdout', (message) => {
-      if (message == '\n') return;
+      // preserve formatting; ignore empty newlines
+      if (message === '\n') return;
       postWindow.append(message);
     });
 
-    lang.on('stderr', (message) => postWindow.append(message.trim()));
+    // stderr handler
+    lang.on('stderr', (message) => {
+      // show stderr but keep original formatting
+      postWindow.append(message);
+    });
 
-    // Could probably conditional this based on a user config
-    postWindow.show();
+    postWindow.show(true);
 
     await lang.boot();
 
     postWindow.appendLine('SCVSC: sclang is ready');
-    statusBar.text = SCLANG_STATUS_BAR_ON;
-    statusBar.show();
+    ensureStatusBarOn();
   } catch (err) {
     lang = null;
-    postWindow.appendLine(err);
-    console.log(err);
+    showError(err);
   }
 }
 
 async function stopSCLang() {
+  if (!lang) {
+    postWindow.appendLine('sclang is not running.');
+    ensureStatusBarOff();
+    return;
+  }
+
   try {
-    await lang.interpret('Server.killAll');
+    // Best-effort kill; Server.killAll is a SuperCollider call string (no parens)
+    try {
+      await lang.interpret('Server.killAll', null, true, false);
+    } catch (e) {
+      // ignore interpret errors while killing
+      postWindow.appendLine('Warning: error while killing server.');
+    }
+
     await lang.quit();
     lang = null;
-    statusBar.text = SCLANG_STATUS_BAR_OFF;
-    statusBar.show();
+    postWindow.appendLine('SCVSC: sclang stopped');
+    ensureStatusBarOff();
   } catch (err) {
-    postWindow.appendLine(err);
-    console.log(err);
+    showError(err);
   }
 }
 
 async function rebootSCLang() {
+  if (!lang) {
+    postWindow.appendLine('sclang is not running — booting a new instance.');
+    return startSCLang();
+  }
+
   try {
     await lang.quit();
     await lang.boot();
+    postWindow.appendLine('SCVSC: sclang rebooted');
+    ensureStatusBarOn();
   } catch (err) {
-    postWindow.appendLine(err);
-    console.log(err);
+    lang = null;
+    showError(err);
   }
 }
 
 async function toggleSCLang() {
-  if (lang === null) {
-    startSCLang();
+  if (!lang) {
+    await startSCLang();
   } else {
-    stopSCLang();
+    await stopSCLang();
   }
 }
 
@@ -96,24 +162,28 @@ async function bootSCSynth() {
     return;
   }
   try {
+    // s.boot returns information; third arg true = withTimeout, fourth arg = postErrors (as in existing usage)
     const result = await lang.interpret('s.boot', null, true, false);
-    console.log(result);
-    postWindow.appendLine(result);
+    postWindow.appendLine(String(result).trim());
   } catch (err) {
-    postWindow.appendLine(err);
-    console.error(err);
+    showError(err);
   }
 }
 
+// Evaluate current selection OR the enclosing parenthesis block (bracket logic)
 async function evaluate() {
   if (!lang) {
-    console.error('sclang not started, cannot boot scsynth.');
+    postWindow.appendLine('sclang not started, cannot evaluate.');
     return;
   }
 
-  const editor = vscode.window.activeTextEditor;
+  const editor = safeEditor();
+  if (!editor) return;
+
+  const document = editor.document;
   const selection = editor.selection;
 
+  // If there's an explicit selection -> evaluate it
   if (selection && !selection.isEmpty) {
     const selectionRange = new vscode.Range(
       selection.start.line,
@@ -122,90 +192,105 @@ async function evaluate() {
       selection.end.character
     );
 
-    const editor = vscode.window.activeTextEditor;
-    const highlighted = editor.document.getText(selectionRange);
-
+    const code = document.getText(selectionRange);
     try {
-      const result = await lang.interpret(highlighted, null, true, false);
-      postWindow.appendLine(result.trim());
-      flashHighlight(vscode.window.activeTextEditor, selectionRange);
+      const result = await lang.interpret(code, null, true, true); // using 4 args
+      postWindow.appendLine(String(result).trim());
+      flashHighlight(editor, selectionRange);
     } catch (err) {
-      postWindow.appendLine(err);
-      console.error(err);
+      showError(err);
     }
-  } else {
-    const ranges = [];
-    let brackets = 0;
+    return;
+  }
 
-    const hyperScopesExt = vscode.extensions.getExtension('draivin.hscopes');
-    const hyperScopes = await hyperScopesExt.activate();
-    const editor = vscode.window.activeTextEditor;
+  // ----- No selection: find enclosing parentheses block -----
+  // Ensure hyperScopes extension exists and is activated
+  const hyperScopesExt = vscode.extensions.getExtension('draivin.hscopes');
+  if (!hyperScopesExt) {
+    postWindow.appendLine('HyperScopes extension not installed; cannot perform bracket-based evaluation.');
+    return;
+  }
 
-    // Get the total line count of the open script
-    const lineCount = vscode.window.activeTextEditor.document.lineCount;
+  let hyperScopes;
+  try {
+    hyperScopes = await hyperScopesExt.activate();
+  } catch (err) {
+    postWindow.appendLine('Failed to activate HyperScopes extension; cannot perform bracket-based evaluation.');
+    console.error(err);
+    return;
+  }
 
-    // For every line, get the text of that line as a string.
-    for (let i = 0; i < lineCount; i++) {
-      const { text } = vscode.window.activeTextEditor.document.lineAt(i);
+  // Scan file and collect ranges where top-level parentheses-enclosed blocks start & end
+  const ranges = []; // will hold [startLine, endLine]
+  let brackets = 0;
 
-      // for every character on the line, check to see if it's a paren
-      for (let j = 0; j < text.length; j++) {
-        const char = text.charAt(j);
+  const lineCount = document.lineCount;
+  for (let i = 0; i < lineCount; i++) {
+    const { text } = document.lineAt(i);
+    for (let j = 0; j < text.length; j++) {
+      const char = text.charAt(j);
 
-        // not totally sure about this --
-        // it has been hastily ported it from hadron editor so I still gotta learn how it works.
-        const { scopes } = hyperScopes.getScopeAt(editor.document, new vscode.Position(i, j));
-        const scopesLength = scopes.length - 1;
-        const lastScope = scopes[scopesLength];
-        if (
-          lastScope === 'comment.single.supercollider' ||
-          lastScope === 'comment.multiline.supercollider' ||
-          lastScope === 'string.quoted.double.supercollider' ||
-          lastScope === 'entity.name.symbol.supercollider' ||
-          lastScope === 'constant.character.escape.supercollider'
-        ) {
-          continue;
-        }
+      // Try to get scopes for this position; if hyperScopes fails to provide them, assume not in comment/string
+      let scopes = [];
+      try {
+        const scopeInfo = hyperScopes.getScopeAt(document, new vscode.Position(i, j));
+        scopes = scopeInfo && scopeInfo.scopes ? scopeInfo.scopes : [];
+      } catch (e) {
+        // If hyperScopes throws, we continue with empty scopes (safe fallback)
+      }
 
-        // gather the bracket ranges
-        if (char === '(' && brackets++ === 0) {
+      const lastScope = scopes.length ? scopes[scopes.length - 1] : undefined;
+
+      // Skip characters inside comments, strings, symbol names, escape sequences
+      if (lastScope && (lastScope.startsWith('comment.') ||
+                        lastScope === 'string.quoted.double.supercollider' ||
+                        lastScope === 'entity.name.symbol.supercollider' ||
+                        lastScope === 'constant.character.escape.supercollider')) {
+        continue;
+      }
+
+      // Track parentheses at top nesting level (brackets increments allow nested parentheses)
+      if (char === '(') {
+        if (brackets === 0) {
+          // start a new range with the current line
           ranges.push([i]);
-        } else if (char === ')' && --brackets === 0) {
-          ranges[ranges.length - 1].push(i);
+        }
+        brackets++;
+      } else if (char === ')') {
+        brackets = Math.max(0, brackets - 1);
+        if (brackets === 0) {
+          // close the most recent range
+          const lastRange = ranges[ranges.length - 1];
+          if (lastRange && lastRange.length === 1) {
+            lastRange.push(i);
+          }
         }
       }
     }
-    // Get where the current cursor is
-    const position = vscode.window.activeTextEditor.selection.active;
+  }
 
-    // not totally sure about this --
-    // it has been hastily ported it from hadron editor so I still gotta learn how it works.
-    const range = ranges.find((range) => {
-      return range[0] <= position.c && position.c <= range[1];
-    });
+  // Find the range that contains the current cursor line
+  const position = editor.selection.active;
+  const rangePair = ranges.find(([start, end]) => start <= position.line && position.line <= end);
 
-    const { text } = vscode.window.activeTextEditor.document.lineAt(range[1]);
-    const lastLineLength = text.length;
+  if (!rangePair) {
+    postWindow.appendLine('No enclosing parentheses block found.');
+    return;
+  }
 
-    const selectionRange = new vscode.Range(
-      range[0],
-      0, // will need to calculate ... because what if the paren is not the first char on the line? does that matter?
-      range[1],
-      lastLineLength
-    );
+  const [startLine, endLine] = rangePair;
+  const endLineLength = document.lineAt(endLine).text.length;
+  // Expand selection from start of startLine to end of endLine
+  const selectionRange = new vscode.Range(startLine, 0, endLine, endLineLength);
+  const code = document.getText(selectionRange);
 
-    const highlighted = editor.document.getText(selectionRange);
-
-    try {
-      const result = await lang.interpret(highlighted, null, true, true, true);
-      console.log(result);
-      postWindow.appendLine(result.trim());
-      flashHighlight(vscode.window.activeTextEditor, selectionRange);
-    } catch (err) {
-      const errString = stringifyError(err);
-      postWindow.appendLine(errString);
-      console.error(errString);
-    }
+  try {
+    // Use 4 args only: (code, fileName=null, withTimeout=true, postErrors=true)
+    const result = await lang.interpret(code, null, true, true);
+    postWindow.appendLine(String(result).trim());
+    flashHighlight(editor, selectionRange);
+  } catch (err) {
+    showError(err);
   }
 }
 
@@ -216,13 +301,13 @@ async function hush() {
   }
   try {
     const result = await lang.interpret('CmdPeriod.run', null, true, false);
-    postWindow.appendLine(result.trim());
+    postWindow.appendLine(String(result).trim());
   } catch (err) {
-    postWindow.appendLine(err);
-    console.error(err);
+    showError(err);
   }
 }
 
+// ---------- Exported API ----------
 module.exports = {
   initStatusBar,
   startSCLang,
